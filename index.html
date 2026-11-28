@@ -2342,14 +2342,111 @@ function doLogin(){
     area.innerHTML = '<div class="user-pill" onclick="window.saveProgress()" title="Saved to this browser"><div class="user-dot"></div>' + name.split(' ')[0] + ' — Saved</div>';
   });
 }
+// ─── SAVE / RESTORE GARDEN ────────────────────────────────────────────────────
+// Autosaves the garden to this browser whenever anything changes, and rebuilds it on load.
+const GARDEN_KEY='vpi_garden_v1';
+let gardenReady=false,gardenRestoring=false,gardenDirty=false,gardenSaveTimer=null,gardenPillTimer=null;
+
+function escHtml(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+
+function collectGarden(){
+  const g={v:1,savedAt:Date.now(),beds:beds.map(function(b){return {type:b.type,name:b.name,left:b.el.style.left,top:b.el.style.top,vegs:(plantings[b.id]||[]).slice()};})};
+  // potato variety (1st early / 2nd early / main crop) is stored globally on VEG.potato, so keep it too
+  if(VEG.potato&&/^Potato \(/.test(VEG.potato.name||'')){
+    g.potato={name:VEG.potato.name,sow:VEG.potato.sow,plant:VEG.potato.plant,harvest:VEG.potato.harvest,totalWeeks:VEG.potato.totalWeeks,tip:VEG.potato.tip};
+  }
+  return g;
+}
+
 function saveProgress(){
-  if(!currentUser)return;
+  if(!gardenReady||gardenRestoring)return false;
+  clearTimeout(gardenSaveTimer);
+  try{ localStorage.setItem(GARDEN_KEY,JSON.stringify(collectGarden())); }catch(e){ return false; }
+  gardenDirty=false;
+  const pill=document.querySelector('#loginArea .user-pill');
+  if(pill&&currentUser){
+    const first=escHtml(currentUser.split(' ')[0]);
+    pill.innerHTML='<div class="user-dot"></div>'+first+' &#10004; Saved';
+    clearTimeout(gardenPillTimer);
+    gardenPillTimer=setTimeout(function(){const p=document.querySelector('#loginArea .user-pill');if(p)p.innerHTML='<div class="user-dot"></div>'+first+' \u2014 Saved';},1800);
+  }
+  return true;
+}
+
+function scheduleGardenSave(){
+  if(!gardenReady||gardenRestoring)return;
+  gardenDirty=true;
+  clearTimeout(gardenSaveTimer);
+  gardenSaveTimer=setTimeout(saveProgress,500);
+}
+
+function readSavedGarden(){
   try{
-    const state={beds:beds.map(b=>({id:b.id,type:b.type,name:b.name,left:b.el.style.left,top:b.el.style.top})),plantings,bedCounter};
-    localStorage.setItem('cultivar_save_'+currentUser,JSON.stringify(state));
-    const area=document.getElementById('loginArea');
-    if(area.querySelector('.user-pill')){area.querySelector('.user-pill').innerHTML='<div class="user-dot"></div>'+currentUser.split(' ')[0]+' &#10004; Saved';setTimeout(()=>{if(area.querySelector('.user-pill'))area.querySelector('.user-pill').innerHTML='<div class="user-dot"></div>'+currentUser.split(' ')[0]+' &mdash; Saved';},1500);}
+    let raw=localStorage.getItem(GARDEN_KEY);
+    if(raw)return JSON.parse(raw);
+    // recover gardens saved by the old "Sign In to Save" button, which wrote data nothing ever read back
+    let name=currentUser;
+    if(!name){const u=JSON.parse(localStorage.getItem('vpi_user')||'null');if(u&&u.name)name=u.name;}
+    if(name){
+      raw=localStorage.getItem('cultivar_save_'+name);
+      if(raw){
+        const old=JSON.parse(raw);
+        return {v:1,_legacy:true,beds:(old.beds||[]).map(function(b){return {type:b.type,name:b.name,left:b.left,top:b.top,vegs:(old.plantings&&old.plantings[b.id])||[]};})};
+      }
+    }
   }catch(e){}
+  return null;
+}
+
+function restoreGarden(){
+  let ok=true;
+  const g=readSavedGarden();
+  if(g&&Array.isArray(g.beds)&&g.beds.length){
+    gardenRestoring=true;
+    try{
+      if(g.potato&&VEG.potato)Object.assign(VEG.potato,g.potato);
+      // returning visitor: skip the first-time "add your first bed" tips
+      onboardStep=2;
+      ['tipNewBed','tipAddVeg'].forEach(function(id){const t=document.getElementById(id);if(t)t.style.display='none';});
+      const canvas=document.getElementById('canvas');
+      g.beds.forEach(function(sb){
+        createBed(String(sb.type||'rectangle'),String(sb.name||'Bed'),[]);
+        const nb=beds[beds.length-1];
+        if(!nb)return;
+        if(sb.left)nb.el.style.left=sb.left;
+        if(sb.top)nb.el.style.top=sb.top;
+        // only rescue a bed that is far out of reach (e.g. saved on a bigger screen); otherwise restore exactly as left
+        const cw=canvas.clientWidth,ch=canvas.clientHeight;
+        if(cw&&ch){
+          const slack=30;
+          let L=parseFloat(nb.el.style.left)||0,T=parseFloat(nb.el.style.top)||0;
+          const maxL=Math.max(0,cw-nb.el.offsetWidth),maxT=Math.max(0,ch-nb.el.offsetHeight);
+          if(L<-slack||L>maxL+slack){L=Math.max(0,Math.min(L,maxL));nb.el.style.left=L+'px';}
+          if(T<-slack||T>maxT+slack){T=Math.max(0,Math.min(T,maxT));nb.el.style.top=T+'px';}
+        }
+        (sb.vegs||[]).forEach(function(k){if(VEG[k])plantVeg(nb.id,k);});
+      });
+      updateActiveBedBar();refreshPalette();
+    }catch(e){
+      ok=false; // never autosave over a garden we failed to load
+      if(window.console)console.error('Garden restore failed',e);
+    }
+    gardenRestoring=false;
+  }
+  gardenReady=ok;
+  if(ok)startGardenAutosave();
+  if(ok&&g&&g._legacy)saveProgress();
+}
+
+function startGardenAutosave(){
+  const canvas=document.getElementById('canvas');
+  if(canvas&&window.MutationObserver){
+    new MutationObserver(scheduleGardenSave).observe(canvas,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['style']});
+  }
+  // flush a pending change when the tab is hidden/closed - but never let an unchanged (possibly stale) tab overwrite a newer save
+  function flush(){if(gardenDirty)saveProgress();}
+  window.addEventListener('pagehide',flush);
+  document.addEventListener('visibilitychange',function(){if(document.visibilityState==='hidden')flush();});
 }
 
 // ─── ACADEMY TOAST ────────────────────────────────────────────────────────────
@@ -2475,6 +2572,7 @@ function vpiInit(){
   wireAll('btn-close-pro-modal', closeProModal);
 
   // pickChip, selectTemplate, selectPotatoType handled inline still
+  restoreGarden();
 }
 // vpiInit called after all consts defined below
 
